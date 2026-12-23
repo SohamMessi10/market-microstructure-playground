@@ -19,9 +19,9 @@ import json
 from importlib import resources
 
 from microstructure.book import Book
-from microstructure.engine import CancelResult, MatchingEngine
+from microstructure.engine import CancelResult, MatchingEngine, Status
 from microstructure.models import Side
-from microstructure.replay import Event, OrderEvent
+from microstructure.replay import Event, MarketEvent, OrderEvent
 
 MAX_VIEW_EVENTS = 2000     # every step stores a book snapshot, so keep the page a sensible size
 MAX_SEGMENTS = 30          # orders drawn per price level; the rest merge into one "more" segment
@@ -85,6 +85,8 @@ def _levels(before, after, book: Book, side: Side, new_order_id: int | None) -> 
 def headline(event: Event) -> str:
     if isinstance(event, OrderEvent):
         return f"{event.side.value.capitalize()} {event.quantity} at {event.price}"
+    if isinstance(event, MarketEvent):
+        return f"Market {event.side.value} {event.quantity}"
     return f"Cancel order {event.order_id}"
 
 
@@ -93,6 +95,11 @@ def outcome(result) -> str:
         if result.ok:
             return f"Cancelled the {result.cancelled} still resting."
         return f"Refused: {result.reason}."
+    if result.status is Status.UNFILLED:
+        return "Nothing to trade against, so the market order is cancelled."
+    if result.status is Status.PARTIALLY_FILLED_CANCELLED:
+        n = len(result.trades)
+        return f"Traded {result.filled} in {n} trade{'s' * (n != 1)}; the rest was cancelled, as the other side ran out."
     if not result.trades:
         return f"Nothing to trade against, so all {result.resting} rest at its limit."
     trades = len(result.trades)
@@ -118,14 +125,17 @@ def build_view(events: list[Event], *, depth: int = DEFAULT_DEPTH, title: str = 
         before = {s: _snapshot(engine.book, s, depth) for s in Side}
         if isinstance(event, OrderEvent):
             result = engine.submit(event.side, event.price, event.quantity, event.trader)
+        elif isinstance(event, MarketEvent):
+            result = engine.submit_market(event.side, event.quantity, event.trader)
         else:
             result = engine.cancel(event.order_id)
         after = {s: _snapshot(engine.book, s, depth) for s in Side}
         new_id = result.order_id if isinstance(event, OrderEvent) and result.resting else None
+        is_order = isinstance(event, (OrderEvent, MarketEvent))
         step = {
             "line": event.line,
             "order_id": result.order_id,
-            "kind": "order" if isinstance(event, OrderEvent) else "cancel",
+            "kind": "order" if is_order else "cancel",
             "headline": headline(event),
             "outcome": outcome(result),
             "ok": not isinstance(result, CancelResult) or result.ok,
@@ -138,9 +148,11 @@ def build_view(events: list[Event], *, depth: int = DEFAULT_DEPTH, title: str = 
             "asks": _levels(before[Side.SELL], after[Side.SELL], engine.book, Side.SELL, new_id),
             "bids": _levels(before[Side.BUY], after[Side.BUY], engine.book, Side.BUY, new_id),
         }
-        if isinstance(event, OrderEvent):
-            step |= {"side": event.side.value, "price": event.price, "quantity": event.quantity,
-                     "trader": event.trader}
+        if is_order:
+            step["side"] = event.side.value
+            if isinstance(event, OrderEvent):
+                step["price"] = event.price
+            step |= {"quantity": event.quantity, "trader": event.trader}
         steps.append(step)
     engine.check()
     return {"title": title, "depth": depth, "steps": steps}

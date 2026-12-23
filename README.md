@@ -73,8 +73,14 @@ One JSON object per line. Blank lines and lines starting with `#` are skipped.
 ```
 {"type": "order", "side": "buy", "price": 100, "quantity": 5, "trader": "ana"}
 {"type": "order", "side": "sell", "price": 99, "quantity": 8, "note": "shown in the log"}
+{"type": "market", "side": "buy", "quantity": 10, "trader": "ben"}
 {"type": "cancel", "order_id": 1}
 ```
+
+A `market` event has no price (adding one is an error). It trades against the best opposite
+prices, oldest first, at each resting order's price, and never rests: whatever is left when the
+other side runs out is cancelled. On an empty side it simply trades nothing (status `unfilled`).
+It takes the next order number like any other order, and can't be cancelled afterwards.
 
 Prices are whole numbers of ticks. Orders are numbered 1, 2, 3… in the order they appear, which
 is what a cancel refers to. A script with any mistake (a misspelled field, a price of `100.5`)
@@ -95,7 +101,7 @@ is rejected with every bad line listed, before anything runs. The full format is
 7. **Cancelling removes only what hasn't traded.** Cancelling an unknown or finished order is
    refused with a reason, and a replay carries on.
 
-Simplified on purpose: no market orders, order changes, self-trade prevention, fees, or auctions.
+Simplified on purpose: no order changes, self-trade prevention, fees, or auctions.
 [`docs/walkthrough.md`](docs/walkthrough.md) works through a sequence of trades by hand, and a
 test replays it to check every number.
 
@@ -174,8 +180,9 @@ anywhere. Browser tests try a note containing `</script><script>alert(1)</script
 
 ## Limitations
 
-- **One instrument, limit orders only.** No market orders, stop orders, order changes, auctions,
-  fees, or self-trade prevention.
+- **One instrument, limit and market orders only.** Market orders have no price protection (they
+  sweep every level) and an unfilled remainder is cancelled, never rested. No stop orders, order
+  changes, auctions, fees, or self-trade prevention.
 - **In memory, single threaded.** Nothing is saved; there is no network interface. Records of
   finished orders are kept for the whole run, which is fine for replaying scripts.
 - **Synthetic data.** The benchmark workloads are generated, not real market data.
@@ -183,7 +190,7 @@ anywhere. Browser tests try a note containing `</script><script>alert(1)</script
 
 ## Possible extensions
 
-Market orders with explicit empty-book handling; a simulated market maker; a C++ matching core
+A simulated market maker; a C++ matching core
 behind the same tests and reference engine; replaying real exchange data formats.
 
 ## More

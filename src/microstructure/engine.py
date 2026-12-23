@@ -34,6 +34,8 @@ class Status(Enum):
     FILLED = "filled"                      # traded completely on arrival
     PARTIALLY_FILLED = "partially_filled"  # traded some, the rest is resting
     RESTING = "resting"                    # traded nothing, all of it is resting
+    PARTIALLY_FILLED_CANCELLED = "partially_filled_cancelled"  # market order: traded some, rest cancelled
+    UNFILLED = "unfilled"                  # market order: traded nothing, all cancelled
 
 
 class OrderState(Enum):
@@ -48,7 +50,7 @@ class OrderRecord:
 
     order_id: int
     side: Side
-    price: int
+    price: int | None  # None for a market order
     quantity: int
     trader: str = ""
     filled: int = 0
@@ -108,14 +110,64 @@ class MatchingEngine:
         self._next_order_id = 1
         self._next_trade_id = 1
 
+    @staticmethod
+    def _check_common(side: object, quantity: object, trader: object) -> None:
+        if not isinstance(side, Side):
+            raise OrderError(f"side must be Side.BUY or Side.SELL, got {side!r}")
+        check_quantity(quantity)
+        if not isinstance(trader, str) or len(trader) > MAX_TRADER_LENGTH:
+            raise OrderError(f"trader must be text of at most {MAX_TRADER_LENGTH} characters")
+
+    def submit_market(self, side: Side, quantity: int, trader: str = "") -> SubmitResult:
+        """Submit a market order: trade at the best prices available, never rest.
+
+        Whatever is left when the opposite side runs out is cancelled.
+        """
+        self._check_common(side, quantity, trader)
+        order_id = self._next_order_id
+        self._next_order_id += 1
+        record = self._orders[order_id] = OrderRecord(order_id, side, None, quantity, trader)
+
+        trades = []
+        left = quantity
+        opposite = self.book.side(side.opposite)
+        while left:
+            best = opposite.best()
+            if best is None:
+                break
+            resting = opposite.level(best).first()
+            quantity_traded = min(left, resting.remaining)
+            trade = Trade(
+                trade_id=self._next_trade_id,
+                price=resting.price,
+                quantity=quantity_traded,
+                buy_order_id=order_id if side is Side.BUY else resting.order_id,
+                sell_order_id=resting.order_id if side is Side.BUY else order_id,
+                aggressor=side,
+            )
+            self._next_trade_id += 1
+            self.book.fill(resting.order_id, quantity_traded)
+            self._orders[resting.order_id].filled += quantity_traded
+            left -= quantity_traded
+            trades.append(trade)
+
+        record.filled = quantity - left
+        record.cancelled = left
+        self.trades.extend(trades)
+        if left == 0:
+            status = Status.FILLED
+        elif record.filled:
+            status = Status.PARTIALLY_FILLED_CANCELLED
+        else:
+            status = Status.UNFILLED
+        return SubmitResult(order_id, status, tuple(trades), record.filled, 0)
+
     def submit(self, side: Side, price: int, quantity: int, trader: str = "") -> SubmitResult:
         """Submit a limit order: buy at most, or sell at least, `price` ticks."""
         if not isinstance(side, Side):
             raise OrderError(f"side must be Side.BUY or Side.SELL, got {side!r}")
         check_price(price)
-        check_quantity(quantity)
-        if not isinstance(trader, str) or len(trader) > MAX_TRADER_LENGTH:
-            raise OrderError(f"trader must be text of at most {MAX_TRADER_LENGTH} characters")
+        self._check_common(side, quantity, trader)
 
         # Ids double as arrival numbers: one counter, so they can't disagree.
         order_id = self._next_order_id
