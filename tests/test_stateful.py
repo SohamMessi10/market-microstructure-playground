@@ -33,6 +33,17 @@ class Exchange(RuleBasedStateMachine):
         assert [(t.price, t.quantity, t.buy_order_id, t.sell_order_id) for t in result.trades] == expected_trades
         assert result.resting == expected_resting
 
+    @rule(side=st.sampled_from(Side), quantity=st.integers(1, 20) | st.integers(50, 200))
+    def submit_market(self, side, quantity):
+        result = self.engine.submit_market(side, quantity)
+        expected_trades, expected_left = self.reference.submit_market(side, quantity)
+        self.submitted += 1
+        assert [(t.price, t.quantity, t.buy_order_id, t.sell_order_id) for t in result.trades] == expected_trades
+        assert result.resting == 0 and result.filled == quantity - expected_left
+        record = self.engine.order(result.order_id)
+        assert record.price is None and record.cancelled == expected_left
+        assert not self.engine.cancel(result.order_id).ok  # finished on arrival, never cancellable
+
     @precondition(lambda self: self.submitted)
     @rule(data=st.data())
     def cancel_an_order(self, data):

@@ -22,7 +22,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from microstructure.engine import MAX_TRADER_LENGTH, CancelResult, MatchingEngine, SubmitResult
+from microstructure.engine import MAX_TRADER_LENGTH, CancelResult, MatchingEngine, Status, SubmitResult
 from microstructure.models import OrderError, Side, check_price, check_quantity
 
 MAX_LINE_LENGTH = 10_000
@@ -57,10 +57,20 @@ class CancelEvent:
     note: str = ""
 
 
-Event = OrderEvent | CancelEvent
+@dataclass(frozen=True, slots=True)
+class MarketEvent:
+    line: int
+    side: Side
+    quantity: int
+    trader: str = ""
+    note: str = ""
+
+
+Event = OrderEvent | CancelEvent | MarketEvent
 
 _FIELDS = {
     "order": ({"type", "side", "price", "quantity"}, {"trader", "note"}),
+    "market": ({"type", "side", "quantity"}, {"trader", "note"}),
     "cancel": ({"type", "order_id"}, {"note"}),
 }
 
@@ -93,7 +103,7 @@ def parse_line(text: str, line: int) -> Event | None:
         raise OrderError('each line must be a JSON object like {"type": "order", ...}')
     kind = data.get("type")
     if kind not in _FIELDS:
-        raise OrderError(f'"type" must be "order" or "cancel", got {json.dumps(kind)}')
+        raise OrderError(f'"type" must be "order" or "cancel" (or "market"), got {json.dumps(kind)}')
     required, optional = _FIELDS[kind]
     if missing := sorted(required - data.keys()):
         raise OrderError(f"{kind} is missing {', '.join(missing)}")
@@ -110,9 +120,11 @@ def parse_line(text: str, line: int) -> Event | None:
         side = Side(data["side"])
     except (ValueError, TypeError):
         raise OrderError(f'side must be "buy" or "sell", got {json.dumps(data["side"])}') from None
-    price = check_price(_whole_number(data["price"], "price"))
+    price = check_price(_whole_number(data["price"], "price")) if kind == "order" else None
     quantity = check_quantity(_whole_number(data["quantity"], "quantity"))
     trader = _text(data.get("trader", ""), "trader", MAX_TRADER_LENGTH)
+    if kind == "market":
+        return MarketEvent(line, side, quantity, trader, note)
     return OrderEvent(line, side, price, quantity, trader, note)
 
 
@@ -164,6 +176,8 @@ def replay(events: Iterable[Event], engine: MatchingEngine | None = None) -> tup
     for event in events:
         if isinstance(event, OrderEvent):
             result = engine.submit(event.side, event.price, event.quantity, event.trader)
+        elif isinstance(event, MarketEvent):
+            result = engine.submit_market(event.side, event.quantity, event.trader)
         else:
             result = engine.cancel(event.order_id)
         steps.append(Step(event, result, engine.book.best_bid(), engine.book.best_ask()))
@@ -185,6 +199,8 @@ def describe_event(event: Event) -> str:
     if isinstance(event, CancelEvent):
         return f"cancel #{event.order_id}"
     who = f" ({event.trader})" if event.trader else ""
+    if isinstance(event, MarketEvent):
+        return f"market {event.side.value} {event.quantity}{who}"
     return f"{event.side.value} {event.quantity} @ {event.price}{who}"
 
 
@@ -192,6 +208,10 @@ def describe_result(result: SubmitResult | CancelResult) -> str:
     if isinstance(result, CancelResult):
         return f"cancelled {result.cancelled}" if result.ok else f"refused: {result.reason}"
     trades = ", ".join(f"{t.quantity} @ {t.price} with #{t.resting_order_id}" for t in result.trades)
+    if result.status is Status.UNFILLED:
+        return "unfilled: nothing to trade against"
+    if result.status is Status.PARTIALLY_FILLED_CANCELLED:
+        return f"traded {result.filled} ({trades}), rest cancelled"
     if not result.trades:
         return f"rests {result.resting}"
     if result.resting:
@@ -210,7 +230,7 @@ def format_text(engine: MatchingEngine, steps: list[Step], depth: int = 5) -> st
         if step.event.note:
             out.append(f"{'':>4}  {'':>5}  note: {step.event.note}")
 
-    orders = sum(isinstance(s.event, OrderEvent) for s in steps)
+    orders = sum(isinstance(s.event, (OrderEvent, MarketEvent)) for s in steps)
     cancels = [s.result for s in steps if isinstance(s.result, CancelResult)]
     refused = sum(not c.ok for c in cancels)
     volume = sum(t.quantity for t in engine.trades)
@@ -234,8 +254,12 @@ def format_text(engine: MatchingEngine, steps: list[Step], depth: int = 5) -> st
 def step_json(step: Step) -> dict:
     event, result = step.event, step.result
     out: dict = {"line": event.line, "order_id": result.order_id}
-    if isinstance(event, OrderEvent):
-        out |= {"type": "order", "side": event.side.value, "price": event.price, "quantity": event.quantity,
+    if isinstance(event, (OrderEvent, MarketEvent)):
+        out["type"] = "market" if isinstance(event, MarketEvent) else "order"
+        out |= {"side": event.side.value}
+        if isinstance(event, OrderEvent):
+            out["price"] = event.price
+        out |= {"quantity": event.quantity,
                 "status": result.status.value, "filled": result.filled, "resting": result.resting,
                 "trades": [{"trade_id": t.trade_id, "price": t.price, "quantity": t.quantity,
                             "buy_order_id": t.buy_order_id, "sell_order_id": t.sell_order_id}

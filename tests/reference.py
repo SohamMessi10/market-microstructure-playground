@@ -43,6 +43,17 @@ class ReferenceEngine:
             self.resting.append([order_id, side, price, left])
         return trades, left
 
+    def submit_market(self, side, quantity):
+        """Like submit, but with no limit and no resting: what's left is cancelled."""
+        order_id = self.next_id
+        far = 10**12
+        trades, left = self.submit(side, far if side is Side.BUY else -far, quantity)
+        # submit() rested the leftover at an absurd price; take it back out and cancel it.
+        if left:
+            self.resting = [o for o in self.resting if o[0] != order_id]
+            self.history[order_id]["cancelled"] = left
+        return trades, left
+
     def cancel(self, order_id):
         """Returns the quantity removed, or one of "unknown", "filled", "cancelled" if refused."""
         if order_id not in self.history:

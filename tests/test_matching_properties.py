@@ -92,6 +92,36 @@ def test_every_submit_follows_the_rules(requests):
         assert engine.trades[trade_id_before:] == list(result.trades)
 
 
+# Limit orders mixed with market orders (price None).
+mixed_requests = st.lists(
+    st.tuples(st.sampled_from(Side), st.none() | st.integers(95, 105), quantities), max_size=80)
+
+
+@given(mixed_requests)
+def test_market_orders_match_the_reference_engine(requests):
+    engine, reference = MatchingEngine(), ReferenceEngine()
+    for side, price, quantity in requests:
+        if price is None:
+            result = engine.submit_market(side, quantity)
+            expected_trades, expected_left = reference.submit_market(side, quantity)
+            assert result.resting == 0
+            assert result.filled + expected_left == quantity
+            assert result.status is (Status.FILLED if not expected_left
+                                    else Status.PARTIALLY_FILLED_CANCELLED if result.filled
+                                    else Status.UNFILLED)
+            record = engine.order(result.order_id)
+            assert record.price is None and record.cancelled == expected_left
+            assert all(t.aggressor is side and t.incoming_order_id == result.order_id for t in result.trades)
+        else:
+            result = engine.submit(side, price, quantity)
+            expected_trades, expected_left = reference.submit(side, price, quantity)
+            assert result.resting == expected_left
+        assert [(t.price, t.quantity, t.buy_order_id, t.sell_order_id) for t in result.trades] == expected_trades
+        assert book_of(engine, Side.BUY) == reference.book(Side.BUY)
+        assert book_of(engine, Side.SELL) == reference.book(Side.SELL)
+        engine.check()
+
+
 @settings(max_examples=50)
 @given(orders)
 def test_same_orders_same_trades(requests):
